@@ -19,7 +19,8 @@
     "worker:dev": "tsx src/scripts/worker.ts",
     "worker:start": "pm2 start ecosystem.config.js --only evss-worker",
     "worker:stop": "pm2 stop ecosystem.config.js --only evss-worker",
-    "worker:restart": "pm2 restart ecosystem.config.js --only evss-worker"
+    "worker:restart": "pm2 restart ecosystem.config.js --only evss-worker",
+    "selfcheck:edit": "tsx scripts/selfcheck-whole-image-edit.ts"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.0.2",

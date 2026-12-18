@@ -4,7 +4,8 @@ import { useState, useRef, useCallback, useEffect, useMemo } from "react"
 import { ImagePreviewModal } from "@/components/ImagePreviewModal"
 import { MultiRegionPicker, type RegionItem } from "@/components/MultiRegionPicker"
 import { RegionInstructionList, type RegionInstruction } from "@/components/RegionInstructionList"
-import { buildMultiRegionSubmitPayload, rectToBboxNorm } from "@/lib/multiregion"
+import { rectToBboxNorm } from "@/lib/multiregion"
+import { buildEditSubmitPayload, isWholeImageEdit } from "@/lib/edit-submit"
 
 // ============ Types ============
 type TabKey = "workbench" | "gallery"
@@ -239,6 +240,8 @@ type StoreState = {
     baseFilename: string
     n: number
     regions: RegionInstruction[]
+    /** 整图指令（不圈区域时提交的整图编辑指令），用于重试 */
+    wholeInstruction?: string
   } | null
   recent: Array<{ id: string; url: string; filename: string; isGenerated?: boolean }>
   activePreview: { url: string; alt: string } | null
@@ -274,7 +277,7 @@ function Workbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => void
       <div className="evss-mode-tabs">
         <button className={`evss-mode-tab ${mode === "edit" ? "active" : ""}`} onClick={() => setMode("edit")}>
           <span className="nav-icon">✏️</span><span>改图</span>
-          <small>选底图 → 圈区域 → 局部重绘</small>
+          <small>选底图 → 写整图指令（整图编辑），或圈区域（局部重绘）</small>
         </button>
         <button className={`evss-mode-tab ${mode === "generate" ? "active" : ""}`} onClick={() => setMode("generate")}>
           <span className="nav-icon">🎨</span><span>生图</span>
@@ -300,6 +303,8 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
   // regions
   const [regions, setRegions] = useState<RegionItem[]>([])
   const [instructions, setInstructions] = useState<RegionInstruction[]>([])
+  // 整图指令：不圈区域时作为整图编辑指令直接透传；圈了区域时走局部重绘、不使用它
+  const [wholeInstruction, setWholeInstruction] = useState<string>("")
   // params
   // Seedream 5.0 Pro 仅支持单图生成，固定为 1 张
   const nChoice: 1 = 1
@@ -322,7 +327,7 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
         setBaseFilename(asset.filename)
         setBaseSize({ w: asset.width || 800, h: asset.height || 800 })
       }
-      setRegions([]); setInstructions([])
+      setRegions([]); setInstructions([]); setWholeInstruction("")
       setStore({ result: { kind: "empty" } })
     }
     window.addEventListener("evss:pick-base", handler as EventListener)
@@ -345,7 +350,7 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
     setBaseUrl(`/api/assets/${a.id}/preview`)
     setBaseFilename(a.filename)
     setBaseSize({ w: a.width || 800, h: a.height || 800 })
-    setRegions([]); setInstructions([])
+    setRegions([]); setInstructions([]); setWholeInstruction("")
     setStore({ result: { kind: "empty" } })
     setGalleryPickOpen(false)
   }
@@ -363,7 +368,7 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
       // 上传后用同源代理预览（原图，用于编辑底图）
       setBaseUrl(`/api/assets/${asset.id}/preview`)
       setBaseSize({ w: asset.width || 800, h: asset.height || 800 })
-      setRegions([]); setInstructions([])
+      setRegions([]); setInstructions([]); setWholeInstruction("")
       setStore({ result: { kind: "empty" } })
       onToast("上传成功", "ok")
     } catch (e: any) { onToast(e.message || "上传失败", "err") }
@@ -398,37 +403,32 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
   // submit
   const submit = async () => {
     if (!baseUrl) { onToast("请先选底图", "err"); return }
-    if (!instructions.length) { onToast("请至少圈选一个区域", "err"); return }
-    if (instructions.some(r => !r.instruction.trim())) { onToast("请填写所有区域指令", "err"); return }
+    const wholeMode = isWholeImageEdit(instructions)
+    if (wholeMode) {
+      // 不圈区域 = 整图编辑：必须写整图指令，不能空提交
+      if (!wholeInstruction.trim()) { onToast("请填写整图指令（不圈区域时走整图编辑）", "err"); return }
+    } else if (instructions.some(r => !r.instruction.trim())) {
+      onToast("请填写所有区域指令", "err"); return
+    }
 
     setSubmitting(true)
     const chosenN = nChoice
     localStorage.setItem(LAST_N_KEY, String(chosenN))
-    const builtRegions = buildMultiRegionSubmitPayload(instructions)
-    const allInstructionText = builtRegions
-      .map(r => `[区域${r.index}] ${r.instruction}`)
-      .join("\n")
-    const payload: Record<string, unknown> = {
-      task_type: "edit",
+    const payload = buildEditSubmitPayload({
+      baseAssetId: baseAssetId || undefined,
+      baseImageId: baseImageId || undefined,
+      instructions,
+      wholeInstruction,
       n: chosenN,
-      edit_instruction_text: allInstructionText,
-      params: {
-        mode: "partial_repaint",
-        count: chosenN,
-        regions: builtRegions.map(r => ({
-          id: r.id,
-          index: r.index,
-          instruction: r.instruction,
-          bbox_norm: r.bbox_norm,
-          referenceAssetId: r.referenceAssetId,
-        })),
-      },
-    }
-    if (baseAssetId) (payload as any).base_asset_id = baseAssetId
-    else if (baseImageId) (payload as any).source_generated_image_id = baseImageId
+      width: baseSize.w,
+      height: baseSize.h,
+    })
     setStore({
       result: { kind: "loading", progress: 5, hint: "已提交，等待 Seedream…" },
-      lastSubmit: { baseAssetId, baseImageId, baseUrl, baseFilename, n: chosenN, regions: instructions },
+      lastSubmit: {
+        baseAssetId, baseImageId, baseUrl, baseFilename, n: chosenN, regions: instructions,
+        wholeInstruction: wholeMode ? wholeInstruction.trim() : "",
+      },
     })
     try {
       const res = await authFetch("/api/generation/tasks", {
@@ -514,6 +514,7 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
     setBaseFilename(last.baseFilename)
     // nChoice 固定为 1，无需恢复历史选择
     setInstructions(last.regions)
+    setWholeInstruction(last.wholeInstruction || "")
     setTimeout(() => submit(), 100)
   }
 
@@ -562,7 +563,7 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
                     if (r.isGenerated) { setBaseImageId(r.id); setBaseAssetId("") }
                     else { setBaseAssetId(r.id); setBaseImageId("") }
                     setBaseUrl(r.url); setBaseFilename(r.filename)
-                    setRegions([]); setInstructions([])
+                    setRegions([]); setInstructions([]); setWholeInstruction("")
                     setStore({ result: { kind: "empty" } })
                   }}
                 />
@@ -577,7 +578,7 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
                 <div className="sub">{baseSize.w}×{baseSize.h} · {baseImageId ? "基于生成图" : "资产"}</div>
               </div>
               <button type="button" className="evss-btn ghost" style={{ marginLeft: "auto" }}
-                onClick={() => { setBaseUrl(""); setBaseAssetId(""); setBaseImageId(""); setRegions([]); setInstructions([]); setStore({ result: { kind: "empty" } }) }}>
+                onClick={() => { setBaseUrl(""); setBaseAssetId(""); setBaseImageId(""); setRegions([]); setInstructions([]); setWholeInstruction(""); setStore({ result: { kind: "empty" } }) }}>
                 清除
               </button>
             </div>
@@ -589,8 +590,34 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
       <section className="evss-card">
         <div className="evss-card-header">
           <div>
-            <h3 className="evss-card-title"><span className="step-badge">2</span>圈选区域 · 填写指令</h3>
-            <p className="evss-card-desc">在图上拖出矩形，每个区域写指令，可附参考图</p>
+            <h3 className="evss-card-title"><span className="step-badge">2</span>整图指令 · 圈选区域</h3>
+            <p className="evss-card-desc">不圈区域 = 整图编辑（按整图指令直接改整张图）；圈了区域 = 局部重绘（每个区域写指令，可附参考图）</p>
+          </div>
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <label
+            htmlFor="evss-whole-instruction"
+            style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#334155", marginBottom: 6 }}
+          >
+            整图指令（不圈区域时生效）
+          </label>
+          <textarea
+            id="evss-whole-instruction"
+            className="ri-textarea"
+            placeholder="例如：把整张图的背景换成米白色，产品主体、位置和文字保持不变"
+            value={wholeInstruction}
+            onChange={(e) => setWholeInstruction(e.target.value)}
+            rows={3}
+            style={{
+              width: "100%", minHeight: 64, padding: 10, border: "1px solid var(--evss-border)",
+              borderRadius: 8, fontSize: 13, fontFamily: "inherit", resize: "vertical",
+              boxSizing: "border-box", outline: "none", lineHeight: 1.5,
+            }}
+          />
+          <div style={{ fontSize: 12, color: "var(--evss-muted)", marginTop: 4 }}>
+            {instructions.length > 0
+              ? `已圈选 ${instructions.length} 个区域：本次走局部重绘，整图指令不生效（删掉所有区域后才是整图编辑）。`
+              : "未圈选区域：本次走整图编辑，整图指令直接交给模型，不会套 bbox 模板。"}
           </div>
         </div>
         <div className="evss-canvas-wrap">
@@ -628,11 +655,15 @@ function EditWorkbench({ onToast }: { onToast: (m: string, k?: "ok" | "err") => 
         <div className="evss-bottom-row" style={{ justifyContent: "flex-end" }}>
           <div className="evss-submit-wrap">
             <button type="button" className="evss-btn primary lg"
-              disabled={submitting || !baseUrl || !instructions.length}
+              disabled={submitting || !baseUrl || (instructions.length === 0 && !wholeInstruction.trim())}
               onClick={submit}>
               {submitting ? "生成中…" : "🚀 生图"}
             </button>
-            <span className="evss-submit-hint">⌘/Ctrl + Enter</span>
+            <span className="evss-submit-hint">
+              {instructions.length > 0
+                ? `局部重绘 · ${instructions.length} 个区域`
+                : "整图编辑"} · ⌘/Ctrl + Enter
+            </span>
           </div>
         </div>
       </section>

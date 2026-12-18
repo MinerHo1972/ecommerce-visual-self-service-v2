@@ -117,7 +117,7 @@ export async function POST(req: NextRequest) {
       }
     } else {
       // --- edit 类型 ---
-      if (!body.edit_instruction_text) {
+      if (typeof body.edit_instruction_text !== 'string' || !body.edit_instruction_text.trim()) {
         return NextResponse.json(
           { error: { code: 'INVALID_INPUT', message: 'edit 类型必须提供 edit_instruction_text' } },
           { status: 400 }
@@ -174,7 +174,8 @@ export async function POST(req: NextRequest) {
       editInstructionText = body.edit_instruction_text
 
       if (outerBaseImageUrl) {
-        inputSnapshot = { baseImageUrl: outerBaseImageUrl, editInstructionText }
+        // baseAssetId 给 worker 用：整图编辑（不使用 partial_repaint）从图库/上传的底图出发时需要它
+        inputSnapshot = { baseImageUrl: outerBaseImageUrl, editInstructionText, baseAssetId: outerBaseAssetId }
       }
     }
 

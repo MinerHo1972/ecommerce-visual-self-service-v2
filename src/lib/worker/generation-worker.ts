@@ -10,6 +10,7 @@ import type { ProviderErrorCode, ProviderImage } from '@/lib/types/provider'
 import { runP0QualityCheck } from '@/lib/quality/p0-check'
 import { runPartialRepaintChain, type ChainRegion } from '@/lib/worker/partial-repaint-chain'
 import { runSeedreamMultiRegion } from '@/lib/worker/seedream-multiregion'
+import { resolveEditPath } from '@/lib/worker/edit-mode'
 import { SeedreamProvider } from '@/lib/providers/seedream-provider'
 import { getSignedUrl } from '@/lib/tos/tos-client'
 
@@ -253,10 +254,9 @@ async function executeTask(task: {
 
     } else {
       // --- edit 路径：两种模式 ---
-      //   1) plain edit: 单图 + instruction → 下一版（原有逻辑）
-      //   2) partial_repaint: params.mode === 'partial_repaint' 时走串行链式编辑
-      const editMode = (paramsJson as Record<string, unknown>).mode
-      const isPartialRepaint = editMode === 'partial_repaint'
+      //   1) 整图编辑（不圈区域）: 指令直接透传 → provider.edit
+      //   2) partial_repaint（圈了区域）: params.mode === 'partial_repaint' 时走多区域/串行链式编辑
+      const isPartialRepaint = resolveEditPath(paramsJson as Record<string, unknown>) === 'partial_repaint'
 
       if (isPartialRepaint) {
         await executePartialRepaint(task, paramsJson as Record<string, unknown>)
@@ -305,7 +305,8 @@ async function executeTask(task: {
   }
 }
 
-// ---- plain edit 辅助（从主分支抽出，保持原有行为）----
+// ---- plain edit 辅助：整图编辑（指令直接透传，不套 bbox 模板）----
+// 源图两种来源：生成图（source_generated_image_id，原有路径）或底图资产（input_snapshot.baseAssetId）
 async function executePlainEdit(
   task: {
     id: string
@@ -313,20 +314,48 @@ async function executePlainEdit(
     source_generated_image_id: string | null
     edit_instruction_text: string | null
     params_json: unknown
+    input_snapshot_json: unknown
   },
   paramsJson: Record<string, unknown>,
   count: number,
 ) {
   const provider = getProvider()
+  const snapshot = (task.input_snapshot_json || {}) as Record<string, unknown>
 
-  const sourceGi = await prisma.generatedImage.findUnique({
-    where: { id: task.source_generated_image_id! },
-    include: { asset: true },
-  })
-  if (!sourceGi || !sourceGi.asset) {
-    throw new Error(`Source generated image not found: ${task.source_generated_image_id}`)
+  let sourceGi: {
+    id: string
+    root_generated_image_id: string | null
+    version_no: number
+    asset: { tos_key: string; width: number | null; height: number | null }
+  } | null = null
+  let sourceImageUrl: string
+  let sourceWidth: number
+  let sourceHeight: number
+
+  if (task.source_generated_image_id) {
+    const gi = await prisma.generatedImage.findUnique({
+      where: { id: task.source_generated_image_id },
+      include: { asset: true },
+    })
+    if (!gi || !gi.asset) {
+      throw new Error(`Source generated image not found: ${task.source_generated_image_id}`)
+    }
+    sourceGi = gi
+    sourceImageUrl = getSignedUrl(gi.asset.tos_key, 300)
+    sourceWidth = gi.asset.width ?? 800
+    sourceHeight = gi.asset.height ?? 800
+  } else {
+    // 整图编辑从图库/上传的底图出发：API 把 baseAssetId 放进 input_snapshot
+    const baseAssetId = (snapshot.baseAssetId as string | undefined) ?? (snapshot.base_asset_id as string | undefined)
+    if (!baseAssetId) {
+      throw new Error('plain_edit: 必须提供 source_generated_image_id 或 base_asset_id')
+    }
+    const asset = await prisma.asset.findUnique({ where: { id: baseAssetId } })
+    if (!asset) throw new Error(`plain_edit: base asset not found: ${baseAssetId}`)
+    sourceImageUrl = getSignedUrl(asset.tos_key, 300)
+    sourceWidth = asset.width ?? 800
+    sourceHeight = asset.height ?? 800
   }
-  const sourceImageUrl = getSignedUrl(sourceGi.asset.tos_key, 300)
 
   const result = await provider.edit({
     sourceImageUrl,
@@ -353,6 +382,7 @@ async function executePlainEdit(
   }
 
   const images = result.images
+  const createdIds: string[] = []
   for (let i = 0; i < images.length; i++) {
     const img = images[i]
     const filename = `edited-${task.id}-${i + 1}.png`
@@ -366,20 +396,21 @@ async function executePlainEdit(
       data: {
         task_id: task.id,
         asset_id: asset.id,
-        root_generated_image_id: sourceGi.root_generated_image_id ?? sourceGi.id,
-        parent_generated_image_id: sourceGi.id,
-        version_no: sourceGi.version_no + 1,
+        root_generated_image_id: sourceGi ? (sourceGi.root_generated_image_id ?? sourceGi.id) : null,
+        parent_generated_image_id: sourceGi ? sourceGi.id : null,
+        version_no: sourceGi ? sourceGi.version_no + 1 : 1,
         variant_index: i + 1,
         is_selected: false,
         edit_instruction_json: { text: task.edit_instruction_text },
         generation_params_json: task.params_json as object,
       },
     })
+    createdIds.push(gi.id)
 
     try {
       const qualityCheck = await runP0QualityCheck({
         asset: { width: img.width, height: img.height },
-        expectedSize: { width: sourceGi.asset.width ?? 800, height: sourceGi.asset.height ?? 800 },
+        expectedSize: { width: sourceWidth, height: sourceHeight },
         layerConfigJson: null,
         variables: null,
       })
@@ -394,13 +425,21 @@ async function executePlainEdit(
           quality_check_json: {
             passed: false,
             checked_at: new Date().toISOString(),
-            dimension: { passed: false, expected: { width: sourceGi.asset.width ?? img.width, height: sourceGi.asset.height ?? img.height }, actual: { width: img.width, height: img.height } },
+            dimension: { passed: false, expected: { width: sourceWidth, height: sourceHeight }, actual: { width: img.width, height: img.height } },
             textOverflows: [],
             issues: [{ type: 'render_warning', severity: 'warning', message: qcErr instanceof Error ? qcErr.message : String(qcErr) }],
           },
         },
       })
     }
+  }
+
+  // 底图资产没有 root：把本次第一张设为 root（与 partial_repaint 的 seedream 路径一致）
+  if (!sourceGi && createdIds.length > 0) {
+    await prisma.generatedImage.updateMany({
+      where: { id: { in: createdIds }, root_generated_image_id: null },
+      data: { root_generated_image_id: createdIds[0] },
+    })
   }
 }
 
